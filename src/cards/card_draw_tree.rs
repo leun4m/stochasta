@@ -1,5 +1,6 @@
 use crate::{CardDeck, CardDrawSequence, Probability, PROBABILITY_ONE, PROBABILITY_ZERO};
 use itertools::Itertools;
+use num_rational::Ratio;
 use std::collections::BTreeMap;
 use std::{
     fmt::{Display, Write},
@@ -211,6 +212,86 @@ where
         }
     }
 
+    /// Returns the probability that every drawn card satisfies `predicate`.
+    ///
+    /// A failed match skips the rest of that branch. With zero draws the
+    /// probability is one.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use stochasta::{CardDeck, CardDrawTree, Probability};
+    ///
+    /// let deck = CardDeck::from(vec!['A', 'A', 'K']);
+    /// let tree = CardDrawTree::shrinking(&deck, 2);
+    /// assert_eq!(tree.probability_all(|&c| c == 'A'), Probability::new(1, 3));
+    /// assert_eq!(tree.probability_any(|&c| c == 'K'), Probability::new(2, 3));
+    /// assert_eq!(tree.probability_none(|&c| c == 'K'), Probability::new(1, 3));
+    /// ```
+    #[must_use]
+    pub fn probability_all(&self, mut predicate: impl FnMut(&C) -> bool) -> Probability {
+        self.matching_mass(&mut predicate).into()
+    }
+
+    fn matching_mass(&self, predicate: &mut impl FnMut(&C) -> bool) -> Ratio<u64> {
+        if self.is_empty() {
+            return *self.probability_in_tree.ratio();
+        }
+        let mut total = Ratio::from_integer(0);
+        for (card, child) in &self.nodes {
+            if predicate(card) {
+                total += child.matching_mass(predicate);
+            }
+        }
+        total
+    }
+
+    /// Returns the probability that no drawn card satisfies `predicate`.
+    ///
+    /// Stops at the first match on each branch. With zero draws the probability is one.
+    #[must_use]
+    pub fn probability_none(&self, mut predicate: impl FnMut(&C) -> bool) -> Probability {
+        self.probability_all(|card| !predicate(card))
+    }
+
+    /// Returns the probability that at least one drawn card satisfies `predicate`.
+    ///
+    /// Stops at the first match on each branch. With zero draws the probability is zero.
+    #[must_use]
+    pub fn probability_any(&self, predicate: impl FnMut(&C) -> bool) -> Probability {
+        self.probability_none(predicate).complementary()
+    }
+
+    /// Returns the total probability of complete sequences satisfying `predicate`.
+    ///
+    /// Visits one sequence at a time. For conditions on individual cards,
+    /// [`Self::probability_all`], [`Self::probability_any`] and [`Self::probability_none`]
+    /// can skip entire branches.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use stochasta::{CardDeck, CardDrawTree, Probability};
+    ///
+    /// let coin = CardDeck::from(vec!['H', 'T']);
+    /// let tree = CardDrawTree::without_shrinking(&coin, 2);
+    /// let same = tree.probability_matching(|seq| seq.cards()[0] == seq.cards()[1]);
+    /// assert_eq!(same, Probability::new(1, 2));
+    /// ```
+    #[must_use]
+    pub fn probability_matching(
+        &self,
+        mut predicate: impl FnMut(&CardDrawSequence<C>) -> bool,
+    ) -> Probability {
+        let mut total = Ratio::from_integer(0);
+        self.visit_paths(&mut Vec::new(), &mut |sequence| {
+            if predicate(&sequence) {
+                total += sequence.probability().ratio();
+            }
+        });
+        total.into()
+    }
+
     /// Returns `true` if the tree has no nodes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -238,27 +319,24 @@ where
     /// ```
     #[must_use]
     pub fn paths(&self) -> Vec<CardDrawSequence<C>> {
-        self.create_paths(&[])
+        let mut paths = Vec::new();
+        self.visit_paths(&mut Vec::new(), &mut |sequence| paths.push(sequence));
+        paths
     }
 
-    fn create_paths(&self, sequence: &[C]) -> Vec<CardDrawSequence<C>> {
-        let mut result = Vec::new();
-
+    fn visit_paths(&self, cards: &mut Vec<C>, visit: &mut impl FnMut(CardDrawSequence<C>)) {
         if self.is_empty() {
-            result.push(CardDrawSequence::new(
-                Vec::from(sequence),
+            visit(CardDrawSequence::new(
+                cards.clone(),
                 self.probability_in_tree,
             ));
         } else {
-            for (card, tree) in &self.nodes {
-                let mut s = Vec::new();
-                s.extend(sequence.iter().cloned());
-                s.push(card.clone());
-                result.extend(tree.create_paths(&s));
+            for (card, child) in &self.nodes {
+                cards.push(card.clone());
+                child.visit_paths(cards, visit);
+                cards.pop();
             }
         }
-
-        result
     }
 }
 
@@ -380,9 +458,67 @@ where
 
 #[cfg(test)]
 mod tests {
-    use num_rational::Ratio;
-
     use super::*;
+
+    #[test]
+    fn matching_probabilities_for_zero_draws() {
+        let tree = CardDrawTree::<u8>::new();
+        assert_eq!(tree.probability_all(|_| false), PROBABILITY_ONE);
+        assert_eq!(tree.probability_none(|_| true), PROBABILITY_ONE);
+        assert_eq!(tree.probability_any(|_| true), PROBABILITY_ZERO);
+        assert_eq!(
+            tree.probability_matching(|seq| seq.cards().is_empty()),
+            PROBABILITY_ONE
+        );
+    }
+
+    #[test]
+    fn matching_probabilities_agree_with_weighted_paths() {
+        let deck = CardDeck::from(vec![1, 1, 2, 3]);
+        for tree in [
+            CardDrawTree::shrinking(&deck, 2),
+            CardDrawTree::without_shrinking(&deck, 2),
+        ] {
+            let paths = tree.paths();
+            let expected = |predicate: fn(&[i32]) -> bool| {
+                paths
+                    .iter()
+                    .filter(|seq| predicate(seq.cards()))
+                    .map(|seq| seq.probability().ratio())
+                    .sum::<Ratio<u64>>()
+            };
+            assert_eq!(
+                tree.probability_all(|&card| card == 1).ratio(),
+                &expected(|cards| cards.iter().all(|&c| c == 1))
+            );
+            assert_eq!(
+                tree.probability_any(|&card| card == 1).ratio(),
+                &expected(|cards| cards.contains(&1))
+            );
+            assert_eq!(
+                tree.probability_none(|&card| card == 1).ratio(),
+                &expected(|cards| !cards.contains(&1))
+            );
+            assert_eq!(
+                tree.probability_matching(|seq| seq.cards()[0] < seq.cards()[1])
+                    .ratio(),
+                &expected(|cards| cards[0] < cards[1])
+            );
+        }
+    }
+
+    #[test]
+    fn matching_stops_at_decisive_cards() {
+        let deck = CardDeck::from(vec![1, 2]);
+        let tree = CardDrawTree::without_shrinking(&deck, 4);
+        let mut calls = 0;
+        let probability = tree.probability_any(|_| {
+            calls += 1;
+            true
+        });
+        assert_eq!(probability, PROBABILITY_ONE);
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn probability_of_empty() {

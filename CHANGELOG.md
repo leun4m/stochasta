@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Query `CardDrawTree` probabilities with `probability_all`, `probability_any`,
+  `probability_none` and `probability_matching` ([#6](https://github.com/leun4m/stochasta/issues/6)).
+
 ## [0.8.3] (2024-05-26)
 
 ### Changed

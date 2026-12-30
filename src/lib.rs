@@ -42,7 +42,6 @@ pub use probability::PROBABILITY_ZERO;
 #[cfg(test)]
 mod tests {
     use crate::{CardDeck, CardDrawTree, Probability, PROBABILITY_ZERO};
-    use num_rational::Ratio;
 
     #[test]
     fn coin_toss_works() {
@@ -88,13 +87,7 @@ mod tests {
     fn poker_hand_just_aces() {
         let deck = create_card_deck();
         let tree = CardDrawTree::shrinking(&deck, 2);
-        let probability: Probability = tree
-            .paths()
-            .iter()
-            .filter(|seq| seq.cards().iter().all(|card| matches!(card, &(_, "A"))))
-            .map(|seq| seq.probability().ratio())
-            .sum::<Ratio<u64>>()
-            .into();
+        let probability = tree.probability_all(|&(_, rank)| rank == "A");
         assert_eq!(probability, Probability::new(6, 1326));
     }
 }
